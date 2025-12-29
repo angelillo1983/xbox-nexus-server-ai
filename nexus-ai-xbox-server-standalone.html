@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Nexus Server Node - Xbox (Standalone)</title>
+    <script type="module">
+        // IMPORTACIÓN DESDE CDN - Funciona con file:// si hay conexión a internet
+        import * as webllm from "https://esm.run/@mlc-ai/web-llm";
+
+        let engine;
+        let isInitializing = false;
+        const modelId = "Phi-3-mini-4k-instruct-q4f16_1-MLC";
+
+        // URLs absolutas correctas para el modelo
+        const MODEL_BASE_URL = "https://huggingface.co/mlc-ai/Phi-3-mini-4k-instruct-q4f16_1-MLC/resolve/main/";
+        const MODEL_CONFIG_URL = `${MODEL_BASE_URL}mlc-chat-config.json`;
+        const MODEL_LIB_URL = "https://raw.githubusercontent.com/mlc-ai/binary-mlc-llm-libs/main/Phi3-mini-4k-instruct/Phi3-mini-4k-instruct-q4f16_1-ctx4k-webgpu.wasm";
+
+        // Verificar conexión a internet
+        async function checkInternetConnection() {
+            try {
+                const response = await fetch('https://www.google.com/favicon.ico', { 
+                    method: 'HEAD', 
+                    mode: 'no-cors',
+                    cache: 'no-cache'
+                });
+                return true;
+            } catch (error) {
+                try {
+                    await fetch('https://esm.run/@mlc-ai/web-llm', { mode: 'no-cors' });
+                    return true;
+                } catch (e) {
+                    return false;
+                }
+            }
+        }
+
+        function log(msg, isError = false) {
+            const status = document.getElementById('status-log');
+            if (!status) {
+                console.log(`[${new Date().toLocaleTimeString()}] ${msg}`);
+                return;
+            }
+            const entry = document.createElement('div');
+            entry.style.color = isError ? '#ff4444' : '#00ff00';
+            entry.style.marginBottom = '5px';
+            entry.innerText = `[${new Date().toLocaleTimeString()}] ${msg}`;
+            status.prepend(entry);
+            
+            // Mantener solo los últimos 50 logs
+            while (status.children.length > 50) {
+                status.removeChild(status.lastChild);
+            }
+            
+            console.log(msg);
+        }
+
+        // Verificar soporte WebGPU con reintentos y detección robusta
+        async function checkWebGPU(retries = 3, delay = 1000) {
+            // Verificar si navigator.gpu existe
+            if (!navigator.gpu) {
+                const errorMsg = "WebGPU no está disponible. Activa WebGPU en edge://flags\n" +
+                               "Pasos: 1) Abre edge://flags 2) Busca 'WebGPU' 3) Cámbialo a 'Enabled' 4) Reinicia Edge";
+                log(errorMsg, true);
+                throw new Error(errorMsg);
+            }
+
+            // Intentar obtener adaptador con reintentos
+            let adapter = null;
+            let lastError = null;
+            
+            for (let attempt = 1; attempt <= retries; attempt++) {
+                try {
+                    log(`Intento ${attempt}/${retries}: Obteniendo adaptador WebGPU...`);
+                    adapter = await navigator.gpu.requestAdapter({
+                        powerPreference: 'high-performance'
+                    });
+                    
+                    if (adapter) {
+                        break;
+                    }
+                } catch (error) {
+                    lastError = error;
+                    log(`Intento ${attempt} fallido: ${error.message}`, true);
+                    if (attempt < retries) {
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                    }
+                }
+            }
+
+            if (!adapter) {
+                const errorMsg = lastError 
+                    ? `No se pudo obtener adaptador WebGPU después de ${retries} intentos: ${lastError.message}`
+                    : `No se pudo obtener adaptador WebGPU después de ${retries} intentos. Verifica que WebGPU esté habilitado en edge://flags`;
+                log(errorMsg, true);
+                throw new Error(errorMsg);
+            }
+
+            // Obtener información del adaptador
+            try {
+                const adapterInfo = await adapter.requestAdapterInfo?.();
+                const info = adapterInfo 
+                    ? `${adapterInfo.description || 'GPU'} (${adapterInfo.vendor || 'Vendor desconocido'}, ${adapterInfo.architecture || 'Arch desconocida'})`
+                    : 'RDNA2 GPU (Xbox Series S/X)';
+                
+                log(`✓ WebGPU detectado: ${info}`, false);
+                return { adapter, adapterInfo };
+            } catch (infoError) {
+                log(`WebGPU detectado pero no se pudo obtener info: ${infoError.message}`, false);
+                return { adapter, adapterInfo: null };
+            }
+        }
+
+        // Lógica de Inferencia (Payload)
+        window.addEventListener('message', async (event) => {
+            if (event.data && event.data.type === 'QUERY') {
+                const prompt = event.data.prompt || '';
+                const preview = prompt.length > 50 ? prompt.substring(0, 50) + '...' : prompt;
+                log(`Recibida petición: "${preview}"`);
+                
+                try {
+                    if (!engine) {
+                        throw new Error("Motor no inicializado. Presiona 'INICIALIZAR' primero.");
+                    }
+                    
+                    if (!prompt || prompt.trim() === '') {
+                        throw new Error("Prompt vacío. Introduce un mensaje válido.");
+                    }
+                    
+                    log("Procesando con Phi-3-mini...");
+                    const result = await engine.chat.completions.create({
+                        messages: [{ role: "user", content: prompt }],
+                        temperature: 0.7,
+                        max_tokens: 512
+                    });
+                    
+                    const response = result.choices[0]?.message?.content || "Error: Respuesta vacía";
+                    log("Inferencia completada con éxito.");
+                    
+                    // Enviar respuesta si la ventana aún está abierta
+                    if (event.source) {
+                        try {
+                            if (!event.source.closed) {
+                                event.source.postMessage({ 
+                                    type: 'RESPONSE', 
+                                    text: response,
+                                    timestamp: Date.now()
+                                }, event.origin);
+                            } else {
+                                log("Ventana de origen cerrada. No se puede enviar respuesta.", true);
+                            }
+                        } catch (postError) {
+                            log(`Error al enviar respuesta: ${postError.message}`, true);
+                        }
+                    }
+                } catch (e) {
+                    const errorMsg = e.message || 'Error desconocido';
+                    log(`ERROR en inferencia: ${errorMsg}`, true);
+                    
+                    // Intentar enviar error
+                    if (event.source) {
+                        try {
+                            if (!event.source.closed) {
+                                event.source.postMessage({ 
+                                    type: 'ERROR', 
+                                    text: errorMsg,
+                                    timestamp: Date.now()
+                                }, event.origin);
+                            }
+                        } catch (postError) {
+                            // Ignorar errores de postMessage si la ventana está cerrada
+                            console.warn("No se pudo enviar mensaje de error:", postError);
+                        }
+                    }
+                }
+            }
+        });
+
+        // Inicialización del Hardware
+        window.initAI = async () => {
+            if (isInitializing) {
+                log("Inicialización ya en curso...", true);
+                return;
+            }
+
+            if (engine) {
+                log("Motor ya inicializado. Nodo listo para recibir peticiones.");
+                return;
+            }
+
+            const btn = document.getElementById('btn-init');
+            if (!btn) return;
+
+            isInitializing = true;
+            btn.disabled = true;
+            btn.style.opacity = "0.5";
+            log("Iniciando secuencia de vinculación WebGPU...");
+
+            try {
+                // Verificar conexión a internet primero
+                log("Verificando conexión a internet...");
+                const hasInternet = await checkInternetConnection();
+                if (!hasInternet) {
+                    throw new Error("Sin conexión a internet. Se requiere para cargar dependencias CDN y el modelo.");
+                }
+                log("✓ Conexión a internet disponible");
+
+                // Verificar WebGPU con reintentos
+                const webgpuCheck = await checkWebGPU(3, 1000);
+                if (!webgpuCheck || !webgpuCheck.adapter) {
+                    throw new Error("WebGPU no disponible después de verificaciones");
+                }
+
+                log("Configurando modelo Phi-3-mini...");
+                
+                const config = { 
+                    model_list: [{
+                        "model_url": MODEL_BASE_URL,
+                        "local_id": modelId,
+                        "model_config_url": MODEL_CONFIG_URL,
+                        "model_lib_url": MODEL_LIB_URL
+                    }],
+                    use_web_worker: false // Desactivado para compatibilidad con Xbox
+                };
+
+                log("Descargando modelo desde HuggingFace (esto puede tardar varios minutos la primera vez)...");
+                log("NOTA: El modelo se cacheará en IndexedDB (~500MB) después de la primera descarga.");
+                
+                engine = await webllm.CreateMLCEngine(modelId, { 
+                    appConfig: config,
+                    initProgressCallback: (report) => {
+                        const progress = report.progress || 0;
+                        const progressText = report.text || "";
+                        log(`Progreso: ${(progress * 100).toFixed(0)}% - ${progressText}`);
+                        if (btn) {
+                            btn.innerText = `CARGANDO... ${(progress * 100).toFixed(0)}%`;
+                        }
+                    }
+                });
+
+                log("✓ HARDWARE RDNA2 VINCULADO. NODO ONLINE.");
+                if (document.getElementById('header')) {
+                    document.getElementById('header').innerText = "NODO ACTIVO - LISTO PARA INFERENCIA";
+                }
+                if (btn) {
+                    btn.style.display = "none";
+                }
+                
+                // Mostrar estadísticas
+                setTimeout(() => {
+                    log(`Modelo: ${modelId}`);
+                    log("Sistema listo para procesar peticiones.");
+                    log("Archivo ejecutándose desde: " + (window.location.protocol === 'file:' ? 'Archivo local' : window.location.href));
+                }, 1000);
+
+            } catch (err) {
+                log(`FALLO CRÍTICO: ${err.message}`, true);
+                log(`Stack: ${err.stack}`, true);
+                
+                if (btn) {
+                    btn.disabled = false;
+                    btn.style.opacity = "1";
+                    btn.innerText = "REINTENTAR";
+                }
+                
+                // Sugerencias de solución específicas
+                if (err.message.includes("WebGPU")) {
+                    log("SOLUCIÓN: Abre edge://flags y activa 'WebGPU' y 'Unsafe WebGPU'", true);
+                    log("Luego reinicia Edge completamente", true);
+                } else if (err.message.includes("internet") || err.message.includes("conexión")) {
+                    log("SOLUCIÓN: Verifica tu conexión a internet", true);
+                    log("Las dependencias CDN y el modelo requieren conexión", true);
+                } else if (err.message.includes("URL") || err.message.includes("fetch")) {
+                    log("SOLUCIÓN: Verifica tu conexión a internet", true);
+                }
+            } finally {
+                isInitializing = false;
+            }
+        };
+
+        // Detección de Mando Xbox
+        let gamepadPolling = false;
+        function pollGamepad() {
+            if (!gamepadPolling) return;
+            
+            const gamepads = navigator.getGamepads();
+            if (gamepads[0] && gamepads[0].buttons[0].pressed && !isInitializing) {
+                window.initAI();
+            }
+            requestAnimationFrame(pollGamepad);
+        }
+
+        window.addEventListener("gamepadconnected", (event) => {
+            log(`✓ Mando Xbox Detectado: ${event.gamepad.id}`);
+            if (!gamepadPolling) {
+                gamepadPolling = true;
+                pollGamepad();
+            }
+        });
+
+        // Inicialización al cargar
+        window.addEventListener('DOMContentLoaded', () => {
+            log("Sistema Nexus Node Server iniciado (Modo Standalone)");
+            log("Protocolo: " + window.location.protocol);
+            log("Presiona 'INICIALIZAR' o el botón A del mando para comenzar");
+            
+            // Verificar WebGPU sin inicializar aún
+            checkWebGPU(1, 500).then((result) => {
+                if (result && result.adapter) {
+                    log("✓ WebGPU pre-verificado: OK");
+                }
+            }).catch(() => {
+                log("ADVERTENCIA: WebGPU no disponible. Actívalo en edge://flags", true);
+            });
+
+            // Verificar conexión a internet
+            checkInternetConnection().then((hasInternet) => {
+                if (hasInternet) {
+                    log("✓ Conexión a internet: OK");
+                } else {
+                    log("ADVERTENCIA: Sin conexión a internet. Las dependencias CDN no se podrán cargar", true);
+                }
+            });
+        });
+
+        // Manejo de errores globales
+        window.addEventListener('error', (event) => {
+            log(`Error global: ${event.message}`, true);
+        });
+
+        window.addEventListener('unhandledrejection', (event) => {
+            log(`Promesa rechazada: ${event.reason}`, true);
+        });
+
+    </script>
+</head>
+<body style="background:#000;color:#0f0;font-family:monospace;margin:0;overflow:hidden;display:flex;flex-direction:column;height:100vh;">
+    <div style="padding:20px;border-bottom:1px solid #222;background:#050505;">
+        <h1 id="header" style="margin:0;font-size:1.5rem;color:#0f0;">NEXUS NODE SERVER v3.0 (STANDALONE)</h1>
+        <p style="color:#444;font-size:0.7rem;">SISTEMA DE INFERENCIA SOBERANO - Xbox Series S/X - Modo Autónomo</p>
+        <p style="color:#666;font-size:0.6rem;margin-top:5px;">Modelo: Phi-3-mini-4k-instruct | WebGPU: RDNA2 | Protocolo: <span id="protocol-display">-</span></p>
+    </div>
+    
+    <div id="main-ui" style="flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:20px;">
+        <button id="btn-init" onclick="initAI()" style="padding:40px 80px;background:#0f0;color:#000;border:none;font-weight:900;font-size:1.5rem;cursor:pointer;border-radius:10px;box-shadow:0 0 30px rgba(0,255,0,0.3);transition:all 0.3s;">
+            INICIALIZAR RDNA2
+        </button>
+        <p style="color:#666;font-size:0.8rem;text-align:center;max-width:600px;">
+            Primera vez: La descarga del modelo puede tardar 5-10 minutos (~500MB).<br>
+            El modelo se cacheará automáticamente en IndexedDB para uso futuro.<br>
+            También puedes usar el botón A del mando Xbox.
+        </p>
+    </div>
+
+    <div id="status-log" style="height:200px;background:#050505;border-top:1px solid #222;padding:15px;font-size:0.75rem;overflow-y:auto;display:flex;flex-direction:column-reverse;">
+        <div style="color:#444;font-style:italic;">> Sistema listo. Esperando interacción...</div>
+    </div>
+
+    <script>
+        // Mostrar protocolo actual
+        document.getElementById('protocol-display').textContent = window.location.protocol === 'file:' ? 'file:// (Local)' : window.location.protocol + '//';
+    </script>
+</body>
+</html>
+
